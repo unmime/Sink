@@ -26,6 +26,8 @@ jobs:
     name: Sync from upstream
     runs-on: ubuntu-latest
     if: ${{ github.event.repository.fork }}
+    outputs:
+      changed: ${{ steps.check.outputs.behind != '0' }}
 
     steps:
       - name: Checkout
@@ -73,3 +75,48 @@ jobs:
           else
             echo "### 🔄 已同步 ${{ steps.check.outputs.behind }} 个上游提交" >> $GITHUB_STEP_SUMMARY
           fi
+
+  # 同步和部署放在同一个 workflow 里。
+  # 原因：sync 用 GITHUB_TOKEN 提交的 push 不会触发新的 workflow 运行（GitHub 防递归），
+  # 所以独立的 deploy.yml 永远不会被同步动作唤起。
+  deploy:
+    name: Build & Deploy
+    needs: sync
+    if: ${{ needs.sync.outputs.changed == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: master
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate deploy config
+        env:
+          DEPLOY_D1_DATABASE_ID: ${{ secrets.DEPLOY_D1_DATABASE_ID }}
+          DEPLOY_KV_NAMESPACE_ID: ${{ secrets.DEPLOY_KV_NAMESPACE_ID }}
+          DEPLOY_D1_DATABASE_NAME: sink
+        run: pnpm deploy:config
+
+      - name: Build
+        run: pnpm build
+
+      - name: Deploy to Cloudflare Workers
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy .output/server/index.mjs --assets .output/public --config wrangler.deploy.jsonc
